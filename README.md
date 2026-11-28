@@ -101,7 +101,7 @@ Pushes to `main` publish `ghcr.io/bunchjesse/rendezvous-relay:latest` (and a tag
 ## Security notes
 
 - **No TLS on the relay hop.** Everything the relay forwards is already encrypted end to end by the peers, and a host proves it owns its key before it's registered, so TLS would hide only the endpoint IDs, namespaces, and traffic volume from someone on the network.
-- **Limits.** By default the relay serves 4096 connections at once, 64 from any one IPv4 address or IPv6 /64 (clients behind one NAT share that), and 32 pending sessions per host; requests must arrive within 10 seconds, and hosts must take a session within 10 seconds. See `RelayServerConfiguration`.
+- **Limits.** By default the relay serves 4096 connections at once, 64 from any one IPv4 address or IPv6 /64 (clients behind one NAT share that), and 32 pending sessions per host; requests must arrive within 10 seconds, and hosts must take a session within 10 seconds. Connections past one of the limits are refused with `busy`. See `RelayServerConfiguration`.
 
 ## Development
 

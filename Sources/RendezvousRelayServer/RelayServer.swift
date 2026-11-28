@@ -15,11 +15,13 @@ public struct RelayServerConfiguration: Sendable {
     /// The namespaces the relay serves, or nil to serve any. Requests in any
     /// other namespace are refused with ``RelayRefusal/namespaceNotAllowed``.
     public var allowedNamespaces: Set<String>?
-    /// Most connections served at once. Later ones are closed on arrival.
+    /// Most connections served at once. Later ones are refused with
+    /// ``RelayRefusal/busy`` and closed.
     public var maxConnections: Int
     /// Most connections served at once from one IPv4 address or IPv6 /64,
     /// the block one IPv6 subscriber typically holds. Behind NAT or a proxy
-    /// that hides clients' addresses, those clients share the limit.
+    /// that hides clients' addresses, those clients share the limit; a
+    /// connection past it is refused with ``RelayRefusal/busy`` and closed.
     public var maxConnectionsPerAddress: Int
     /// Most sessions one host may have waiting to be accepted.
     public var maxPendingSessionsPerHost: Int
@@ -127,7 +129,23 @@ public final class RelayServer: Sendable {
                         for try await connection in connections {
                             let address = Self.limitKey(for: connection.channel.remoteAddress)
                             guard admitConnection(from: address) else {
-                                connection.channel.close(promise: nil)
+                                // An `NIOAsyncChannel` must go through
+                                // `executeThenClose`: dropping it deinits its
+                                // outbound writer unfinished, which traps the
+                                // process. A failure below just means the peer
+                                // is gone, as in `serve`.
+                                group.addTask {
+                                    // Bound the wait: a peer that never reads
+                                    // its refusal can't hold this task past
+                                    // the request deadline.
+                                    let deadline = connection.channel.eventLoop.scheduleTask(in: self.configuration.requestTimeout) {
+                                        connection.channel.close(promise: nil)
+                                    }
+                                    try? await connection.executeThenClose { _, outbound in
+                                        try await Self.send(.refused(.busy), to: outbound)
+                                    }
+                                    deadline.cancel()
+                                }
                                 continue
                             }
                             group.addTask {

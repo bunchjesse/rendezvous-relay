@@ -114,6 +114,54 @@ struct RelayServerTests {
         control.close()
         await relay.stop()
     }
+
+    /// A connection past the overall or per-address limit is refused with
+    /// `busy` — never dropped, because dropping an `NIOAsyncChannel` traps
+    /// the process — and the relay keeps serving afterwards.
+    @Test(arguments: [
+        (maxConnections: 1, maxConnectionsPerAddress: 64),
+        (maxConnections: 4096, maxConnectionsPerAddress: 1),
+    ])
+    func connectionsPastTheLimitAreRefusedAndSurvived(
+        maxConnections: Int,
+        maxConnectionsPerAddress: Int
+    ) async throws {
+        let relay = try await TestRelay.start(limits: (maxConnections, maxConnectionsPerAddress))
+        let host = TestIdentity()
+
+        // A registered control connection occupies the limit; `registered`
+        // proves the relay has counted it.
+        var control = try await RawRelayConnection.registered(port: relay.port, host: host)
+
+        // The next connection is past the limit and must be refused `busy`.
+        var refused = try await RawRelayConnection.open(port: relay.port, sending: .connect(namespace: "test", endpointID: host.endpointID))
+        #expect(try await refused.next() == .refused(.busy))
+        refused.close()
+
+        // Once the slot is released the relay admits connections again.
+        // Release is asynchronous, so keep asking until the answer isn't
+        // `busy`; the unregistered host's answer, `hostOffline`, is what
+        // an admitted connection then gets.
+        control.close()
+        let away = TestIdentity()
+        var admitted: RawRelayConnection?
+        var admission: RelayEvent?
+        for _ in 0..<50 {
+            var probe = try await RawRelayConnection.open(port: relay.port, sending: .connect(namespace: "test", endpointID: away.endpointID))
+            let answer = try await probe.next()
+            if answer == .refused(.busy) {
+                probe.close()
+                try await Task.sleep(for: .milliseconds(100))
+            } else {
+                admission = answer
+                admitted = probe
+                break
+            }
+        }
+        #expect(admission == .refused(.hostOffline))
+        admitted?.close()
+        await relay.stop()
+    }
 }
 
 /// ``RelayHost`` registering with a real relay and taking sessions through it.

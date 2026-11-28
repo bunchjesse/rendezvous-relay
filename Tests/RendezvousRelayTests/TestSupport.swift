@@ -14,16 +14,25 @@ struct TestRelay {
     /// The task running the relay.
     private let task: Task<Void, any Error>
 
-    /// Starts a relay serving `allowedNamespaces` (nil for any).
-    static func start(allowedNamespaces: Set<String>? = nil) async throws -> TestRelay {
-        let server = RelayServer(configuration: RelayServerConfiguration(
+    /// Starts a relay serving `allowedNamespaces` (nil for any), with
+    /// `limits`' connection limits in place of the production defaults.
+    static func start(
+        allowedNamespaces: Set<String>? = nil,
+        limits: (maxConnections: Int, maxConnectionsPerAddress: Int)? = nil
+    ) async throws -> TestRelay {
+        var configuration = RelayServerConfiguration(
             host: "127.0.0.1",
             port: 0,
             allowedNamespaces: allowedNamespaces,
             requestTimeout: .seconds(5),
             sessionTimeout: .seconds(5),
             log: { _ in }
-        ))
+        )
+        if let limits {
+            configuration.maxConnections = limits.maxConnections
+            configuration.maxConnectionsPerAddress = limits.maxConnectionsPerAddress
+        }
+        let server = RelayServer(configuration: configuration)
         let (bound, continuation) = AsyncStream.makeStream(of: Int.self)
         let task = Task { try await server.run { continuation.yield($0) } }
         var ports = bound.makeAsyncIterator()
@@ -189,6 +198,24 @@ struct RawRelayConnection {
     mutating func next() async throws -> RelayEvent {
         guard let event = try await events.next() else { throw RelayClientError.connectionClosed }
         return event
+    }
+
+    /// Opens a control connection to the relay on `port` and registers
+    /// `host` on it, answering the challenge.
+    ///
+    /// - Throws: `RelayClientError.unexpectedEvent` for any answer other
+    ///   than the challenge and `registered` the handshake expects, such as
+    ///   a refusal.
+    static func registered(port: Int, host: TestIdentity, namespace: String = "test") async throws -> RawRelayConnection {
+        var connection = try await RawRelayConnection.open(port: port, sending: .listen(namespace: namespace, endpointID: host.endpointID))
+        guard case .challenge(let nonce) = try await connection.next() else {
+            throw RelayClientError.unexpectedEvent(.registered)
+        }
+        try await connection.send(.proof(signature: try host.sign(RelayFrame.listenProofPayload(namespace: namespace, endpointID: host.endpointID, nonce: nonce))))
+        guard case .registered = try await connection.next() else {
+            throw RelayClientError.unexpectedEvent(.refused(.invalidProof))
+        }
+        return connection
     }
 
     /// Closes the connection.
