@@ -46,7 +46,7 @@ public struct RelayAddress: Sendable, Hashable, CustomStringConvertible {
             guard let close = string.firstIndex(of: "]") else { return nil }
             let host = String(string[string.index(after: string.startIndex)..<close])
             let rest = string[string.index(after: close)...]
-            guard !host.isEmpty else { return nil }
+            guard !host.isEmpty, !host.contains("["), !host.contains("]") else { return nil }
             if rest.isEmpty { return (host, defaultPort) }
             guard rest.hasPrefix(":"), let port = validPort(rest.dropFirst()) else { return nil }
             return (host, port)
@@ -60,8 +60,29 @@ public struct RelayAddress: Sendable, Hashable, CustomStringConvertible {
             return (String(parts[0]), port)
         default:
             // A bare IPv6 literal; it needs brackets to carry a port.
-            guard parts.allSatisfy({ $0.allSatisfy(\.isHexDigit) }) else { return nil }
+            guard isValidIPv6Literal(string) else { return nil }
             return (string, defaultPort)
         }
+    }
+
+    /// Whether `string` is a syntactically valid IPv6 literal (with optional
+    /// `::` compression and at most 8 16-bit hex groups).
+    private static func isValidIPv6Literal(_ string: String) -> Bool {
+        guard !string.contains(":::") else { return false }
+        let halves = string.components(separatedBy: "::")
+        guard halves.count <= 2 else { return false }
+        func validGroups(_ part: String) -> Int? {
+            if part.isEmpty { return 0 }
+            let groups = part.split(separator: ":", omittingEmptySubsequences: false)
+            guard groups.allSatisfy({ (1...4).contains($0.count) && $0.allSatisfy({ $0.isASCII && $0.isHexDigit }) }) else {
+                return nil
+            }
+            return groups.count
+        }
+        if halves.count == 1 {
+            return validGroups(halves[0]) == 8
+        }
+        guard let left = validGroups(halves[0]), let right = validGroups(halves[1]) else { return false }
+        return left + right < 8
     }
 }

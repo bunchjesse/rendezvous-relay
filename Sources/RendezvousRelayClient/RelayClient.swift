@@ -57,9 +57,15 @@ public enum RelayClient {
         timeout: TimeAmount,
         install: @escaping @Sendable (any Channel) throws -> Result
     ) throws -> EventLoopFuture<Result> {
+        let encoded = try RelayFrame.encode(request)
         let promise = channel.eventLoop.makePromise(of: Result.self)
-        let handler = RelayHandshakeHandler(request: try RelayFrame.encode(request), timeout: timeout, promise: promise, install: install)
-        try channel.pipeline.syncOperations.addHandler(handler)
+        let handler = RelayHandshakeHandler(request: encoded, timeout: timeout, promise: promise, install: install)
+        do {
+            try channel.pipeline.syncOperations.addHandler(handler)
+        } catch {
+            promise.fail(error)
+            throw error
+        }
         return promise.futureResult
     }
 }

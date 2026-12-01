@@ -1,4 +1,5 @@
 import Foundation
+import RendezvousRelayProtocol
 import RendezvousRelayServer
 
 /// `rendezvous-relay [--host <address>] [--port <port>] [--allow-namespace <namespace>]...`
@@ -14,12 +15,15 @@ if let host = environment["RELAY_HOST"], !host.isEmpty {
     configuration.host = host
 }
 if let raw = environment["RELAY_PORT"], !raw.isEmpty {
-    guard let port = Int(raw) else { exitWithUsage("RELAY_PORT isn't a port: \(raw)") }
+    guard let port = Int(raw), (1...65535).contains(port) else { exitWithUsage("RELAY_PORT isn't a valid port: \(raw)") }
     configuration.port = port
 }
 if let list = environment["RELAY_ALLOWED_NAMESPACES"], !list.isEmpty {
     let namespaces = list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     guard !namespaces.isEmpty else { exitWithUsage("RELAY_ALLOWED_NAMESPACES names no namespace") }
+    for namespace in namespaces where !RelayFrame.isWellFormedNamespace(namespace) {
+        exitWithUsage("RELAY_ALLOWED_NAMESPACES contains an invalid namespace")
+    }
     configuration.allowedNamespaces = Set(namespaces)
 }
 
@@ -28,13 +32,17 @@ var arguments = CommandLine.arguments.dropFirst()
 while let flag = arguments.popFirst() {
     switch flag {
     case "--host":
-        guard let value = arguments.popFirst() else { exitWithUsage() }
+        guard let value = arguments.popFirst(), !value.isEmpty else { exitWithUsage() }
         configuration.host = value
     case "--port":
-        guard let value = arguments.popFirst().flatMap(Int.init) else { exitWithUsage() }
+        guard let value = arguments.popFirst().flatMap(Int.init), (1...65535).contains(value) else {
+            exitWithUsage("--port must be between 1 and 65535")
+        }
         configuration.port = value
     case "--allow-namespace":
-        guard let value = arguments.popFirst(), !value.isEmpty else { exitWithUsage() }
+        guard let value = arguments.popFirst(), RelayFrame.isWellFormedNamespace(value) else {
+            exitWithUsage("--allow-namespace requires a non-empty valid namespace")
+        }
         flagNamespaces.insert(value)
     default:
         exitWithUsage()

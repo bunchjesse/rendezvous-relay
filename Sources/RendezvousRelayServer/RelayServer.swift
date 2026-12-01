@@ -1,4 +1,9 @@
 import Crypto
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 import NIOCore
 import NIOPosix
@@ -29,10 +34,14 @@ public struct RelayServerConfiguration: Sendable {
     public var requestTimeout: TimeAmount
     /// How long a host has to accept a session.
     public var sessionTimeout: TimeAmount
-    /// How often the relay pings each host's control connection.
+    /// How often the relay pings each host's control connection. Must stay
+    /// below the host's ``RelayHost/controlTimeout`` (50 s).
     public var pingInterval: TimeAmount
     /// How long a control connection may stay silent before the relay drops it.
     public var controlTimeout: TimeAmount
+    /// How long a spliced session may stay half-closed after one side sends
+    /// EOF before the relay closes both sides.
+    public var halfCloseTimeout: TimeAmount
     /// Receives one line per notable event: listening, hosts registering
     /// and leaving, refused namespaces.
     public var log: @Sendable (String) -> Void
@@ -49,6 +58,7 @@ public struct RelayServerConfiguration: Sendable {
         sessionTimeout: TimeAmount = .seconds(10),
         pingInterval: TimeAmount = .seconds(20),
         controlTimeout: TimeAmount = .seconds(60),
+        halfCloseTimeout: TimeAmount = .seconds(30),
         log: @escaping @Sendable (String) -> Void = RelayServerConfiguration.standardErrorLog
     ) {
         self.host = host
@@ -61,6 +71,7 @@ public struct RelayServerConfiguration: Sendable {
         self.sessionTimeout = sessionTimeout
         self.pingInterval = pingInterval
         self.controlTimeout = controlTimeout
+        self.halfCloseTimeout = halfCloseTimeout
         self.log = log
     }
 
@@ -88,7 +99,7 @@ public final class RelayServer: Sendable {
     private typealias Outbound = NIOAsyncChannelOutboundWriter<ByteBuffer>
 
     /// Longest namespace the relay accepts, in UTF-8 bytes.
-    static let maxNamespaceLength = 256
+    static let maxNamespaceLength = RelayFrame.maxNamespaceLength
 
     /// Limits and timings.
     private let configuration: RelayServerConfiguration
@@ -112,7 +123,7 @@ public final class RelayServer: Sendable {
         } else {
             do {
                 server = try await bind(host: "::")
-            } catch {
+            } catch let error as IOError where Self.isIPv6Unavailable(error) {
                 // Docker's default networks have no IPv6.
                 server = try await bind(host: "0.0.0.0")
             }
@@ -122,6 +133,7 @@ public final class RelayServer: Sendable {
         let namespaces = configuration.allowedNamespaces.map { $0.sorted().joined(separator: ", ") } ?? "any namespace"
         configuration.log("Listening on \(server.channel.localAddress?.ipAddress ?? "?") port \(port), serving \(namespaces)")
 
+        var acceptFailure: (any Error)?
         try await withTaskCancellationHandler {
             try await server.executeThenClose { connections in
                 await withDiscardingTaskGroup { group in
@@ -141,10 +153,10 @@ public final class RelayServer: Sendable {
                                     let deadline = connection.channel.eventLoop.scheduleTask(in: self.configuration.requestTimeout) {
                                         connection.channel.close(promise: nil)
                                     }
+                                    defer { deadline.cancel() }
                                     try? await connection.executeThenClose { _, outbound in
                                         try await Self.send(.refused(.busy), to: outbound)
                                     }
-                                    deadline.cancel()
                                 }
                                 continue
                             }
@@ -153,22 +165,40 @@ public final class RelayServer: Sendable {
                                 self.releaseConnection(from: address)
                             }
                         }
-                    } catch where !(error is CancellationError) {
+                    } catch is CancellationError {
+                        // Normal shutdown.
+                    } catch {
                         configuration.log("Stopped accepting: \(error)")
-                    } catch {}
+                        acceptFailure = error
+                    }
                     group.cancelAll()
                 }
             }
         } onCancel: {
             server.channel.close(promise: nil)
         }
+        if let acceptFailure, !Task.isCancelled {
+            throw acceptFailure
+        }
+    }
+
+    /// Whether a bind error on `::` means the host lacks IPv6 support rather
+    /// than a real conflict like `EADDRINUSE` or `EACCES`.
+    private static func isIPv6Unavailable(_ error: IOError) -> Bool {
+        error.errnoCode == EAFNOSUPPORT || error.errnoCode == EADDRNOTAVAIL || error.errnoCode == EPROTONOSUPPORT
     }
 
     /// Listens on `host` and the configured port.
     private func bind(host: String) async throws -> NIOAsyncChannel<Connection, Never> {
-        try await ServerBootstrap(group: group)
+        let log = configuration.log
+        return try await ServerBootstrap(group: group)
             .serverChannelOption(.backlog, value: 256)
             .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+            .serverChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(TransientAcceptErrorHandler(log: log))
+                }
+            }
             .bind(host: host, port: configuration.port) { [configuration] channel in
                 channel.eventLoop.makeCompletedFuture {
                     Self.tune(channel, log: configuration.log)
@@ -184,15 +214,25 @@ public final class RelayServer: Sendable {
     private static let refusedOptions = NIOLockedValueBox<Set<String>>([])
 
     /// Applies the socket options the relay prefers. They only tune
-    /// performance, so one the platform refuses is logged and skipped: as
-    /// `childChannelOption`s, a failure would end the whole accept loop.
+    /// performance and dead-peer detection, so one the platform refuses is
+    /// logged and skipped: as `childChannelOption`s, a failure would end the
+    /// whole accept loop.
     private static func tune(_ channel: any Channel, log: @Sendable (String) -> Void) {
         let options = channel.syncOptions
-        let settings: [(String, () throws -> Void)] = [
+        var settings: [(String, () throws -> Void)] = [
             ("allowRemoteHalfClosure", { try options?.setOption(.allowRemoteHalfClosure, value: true) }),
             ("TCP_NODELAY", { try options?.setOption(.socketOption(.tcp_nodelay), value: 1) }),
             ("SO_KEEPALIVE", { try options?.setOption(.socketOption(.so_keepalive), value: 1) }),
         ]
+        #if canImport(Darwin)
+        settings.append(("TCP_KEEPALIVE", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPALIVE)), value: 60) }))
+        settings.append(("TCP_KEEPINTVL", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPINTVL)), value: 15) }))
+        settings.append(("TCP_KEEPCNT", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPCNT)), value: 4) }))
+        #elseif canImport(Glibc)
+        settings.append(("TCP_KEEPIDLE", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPIDLE)), value: 60) }))
+        settings.append(("TCP_KEEPINTVL", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPINTVL)), value: 15) }))
+        settings.append(("TCP_KEEPCNT", { try options?.setOption(.socket(SocketOptionLevel(IPPROTO_TCP), SocketOptionName(TCP_KEEPCNT)), value: 4) }))
+        #endif
         for (name, apply) in settings {
             do {
                 try apply()
@@ -252,26 +292,35 @@ public final class RelayServer: Sendable {
                 let deadline = channel.eventLoop.scheduleTask(in: configuration.requestTimeout) {
                     channel.close(promise: nil)
                 }
-                guard let request = try await reader.next(RelayRequest.self) else {
-                    deadline.cancel()
-                    return
-                }
-                if let refusal = refusal(for: request) {
-                    deadline.cancel()
-                    try await Self.send(.refused(refusal), to: outbound)
+                defer { deadline.cancel() }
+                let request: RelayRequest
+                do {
+                    guard let first = try await reader.next(RelayRequest.self) else { return }
+                    request = first
+                } catch is RelayFrameError {
+                    try await Self.send(.refused(.invalidRequest), to: outbound)
                     return
                 }
                 switch request {
                 case .listen(let namespace, let endpointID):
-                    try await serveHost(namespace: namespace, endpointID: endpointID, channel: channel, reader: &reader, outbound: outbound, deadline: deadline)
+                    switch validate(namespace: namespace, endpointID: endpointID) {
+                    case .valid(let publicKey):
+                        try await serveHost(namespace: namespace, endpointID: endpointID, publicKey: publicKey, channel: channel, reader: &reader, outbound: outbound, deadline: deadline)
+                    case .refused(let refusal):
+                        try await Self.send(.refused(refusal), to: outbound)
+                    }
                 case .connect(let namespace, let endpointID):
                     deadline.cancel()
-                    try await serveClient(key: HostKey(namespace: namespace, endpointID: endpointID), channel: channel, reader: &reader, outbound: outbound)
+                    switch validate(namespace: namespace, endpointID: endpointID) {
+                    case .valid(let publicKey):
+                        try await serveClient(key: HostKey(namespace: namespace, endpointID: endpointID), publicKey: publicKey, channel: channel, reader: &reader, outbound: outbound)
+                    case .refused(let refusal):
+                        try await Self.send(.refused(refusal), to: outbound)
+                    }
                 case .accept(let sessionID, let signature):
                     deadline.cancel()
                     try await serveAccept(sessionID: sessionID, signature: signature, channel: channel, reader: &reader, outbound: outbound)
                 case .proof, .pong:
-                    deadline.cancel()
                     try await Self.send(.refused(.invalidRequest), to: outbound)
                 }
             }
@@ -280,39 +329,31 @@ public final class RelayServer: Sendable {
         }
     }
 
-    /// Why `request` can't be served at all, before any state is touched:
-    /// a malformed namespace or endpoint ID, or a namespace this relay
-    /// doesn't serve.
-    private func refusal(for request: RelayRequest) -> RelayRefusal? {
-        let namespace: String
-        let endpointID: String
-        switch request {
-        case .listen(let ns, let id), .connect(let ns, let id):
-            namespace = ns
-            endpointID = id
-        case .accept, .proof, .pong:
-            return nil
-        }
-        guard Self.isWellFormed(namespace: namespace), Self.publicKey(for: endpointID) != nil else {
-            return .invalidRequest
+    /// Outcome of validating a request's namespace and endpoint ID.
+    private enum Validation {
+        /// Request is well-formed and allowed; carries the parsed Ed25519 key.
+        case valid(Curve25519.Signing.PublicKey)
+        /// Request must be refused for this reason.
+        case refused(RelayRefusal)
+    }
+
+    /// Validates `namespace` and `endpointID`, returning the parsed Ed25519
+    /// public key or the refusal reason.
+    private func validate(namespace: String, endpointID: String) -> Validation {
+        guard RelayFrame.isWellFormedNamespace(namespace), let publicKey = Self.publicKey(for: endpointID) else {
+            return .refused(.invalidRequest)
         }
         if let allowed = configuration.allowedNamespaces, !allowed.contains(namespace) {
             configuration.log("Refused namespace \(Self.loggable(namespace))")
-            return .namespaceNotAllowed
+            return .refused(.namespaceNotAllowed)
         }
-        return nil
+        return .valid(publicKey)
     }
 
     /// `namespace` quoted and capped for a log line: it's the client's, so
     /// it must not be able to forge or flood lines.
     private static func loggable(_ namespace: String) -> String {
         String(namespace.prefix(64)).debugDescription
-    }
-
-    /// Whether `namespace` is one the proof payloads can carry unambiguously.
-    private static func isWellFormed(namespace: String) -> Bool {
-        let bytes = namespace.utf8
-        return !bytes.isEmpty && bytes.count <= maxNamespaceLength && !bytes.contains(0)
     }
 
     /// The Ed25519 key `endpointID` names, or nil if it names none.
@@ -328,20 +369,22 @@ public final class RelayServer: Sendable {
     private func serveHost(
         namespace: String,
         endpointID: String,
+        publicKey: Curve25519.Signing.PublicKey,
         channel: any Channel,
         reader: inout FrameReader,
         outbound: Outbound,
         deadline: Scheduled<Void>
     ) async throws {
-        guard let publicKey = Self.publicKey(for: endpointID) else {
-            deadline.cancel()
+        let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+        try await Self.send(.challenge(nonce: nonce), to: outbound)
+        let proofFrame: RelayRequest?
+        do {
+            proofFrame = try await reader.next(RelayRequest.self)
+        } catch is RelayFrameError {
             try await Self.send(.refused(.invalidRequest), to: outbound)
             return
         }
-        let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
-        try await Self.send(.challenge(nonce: nonce), to: outbound)
-        guard case .proof(let signature)? = try await reader.next(RelayRequest.self) else {
-            deadline.cancel()
+        guard case .proof(let signature)? = proofFrame else {
             try await Self.send(.refused(.invalidRequest), to: outbound)
             return
         }
@@ -385,7 +428,15 @@ public final class RelayServer: Sendable {
             Task { try? await Self.send(.ping, to: outbound) }
         }
         defer { pinger.cancel() }
-        while let message = try await reader.next(RelayRequest.self) {
+        while true {
+            let message: RelayRequest?
+            do {
+                message = try await reader.next(RelayRequest.self)
+            } catch is RelayFrameError {
+                try await Self.send(.refused(.invalidRequest), to: outbound)
+                return
+            }
+            guard let message else { break }
             guard message == .pong else {
                 try await Self.send(.refused(.invalidRequest), to: outbound)
                 return
@@ -398,9 +449,15 @@ public final class RelayServer: Sendable {
 
     /// Asks the host `key` to take a new session for this client, and
     /// splices the two once it does.
-    private func serveClient(key: HostKey, channel: any Channel, reader: inout FrameReader, outbound: Outbound) async throws {
+    private func serveClient(
+        key: HostKey,
+        publicKey: Curve25519.Signing.PublicKey,
+        channel: any Channel,
+        reader: inout FrameReader,
+        outbound: Outbound
+    ) async throws {
         let sessionID = Data((0..<RelayFrame.sessionIDByteCount).map { _ in UInt8.random(in: .min ... .max) }).relayHex
-        let session = PendingSession(hostKey: key, clientChannel: channel, clientOutbound: outbound)
+        let session = PendingSession(hostKey: key, hostPublicKey: publicKey, clientChannel: channel, clientOutbound: outbound)
         // Either the host to ask, or why there's none to ask.
         enum Lookup {
             case host(HostRegistration)
@@ -408,9 +465,10 @@ public final class RelayServer: Sendable {
         }
         let lookup = state.withLockedValue { state -> Lookup in
             guard let host = state.hosts[key] else { return .refused(.hostOffline) }
-            let waiting = state.sessions.values.count { $0.hostKey == key }
+            let waiting = state.pendingSessionsByHost[key, default: 0]
             guard waiting < configuration.maxPendingSessionsPerHost else { return .refused(.busy) }
             state.sessions[sessionID] = session
+            state.pendingSessionsByHost[key] = waiting + 1
             return .host(host)
         }
         let host: HostRegistration
@@ -425,10 +483,24 @@ public final class RelayServer: Sendable {
         let timeout = channel.eventLoop.scheduleTask(in: configuration.sessionTimeout) {
             session.resolve(with: nil)
         }
-        try? await Self.send(.incoming(sessionID: sessionID), to: host.outbound)
-        let pairing = await session.waitForHost()
+        defer {
+            timeout.cancel()
+            removePendingSession(id: sessionID)
+        }
+        do {
+            try await Self.send(.incoming(sessionID: sessionID), to: host.outbound)
+        } catch {
+            session.resolve(with: nil)
+            try await Self.send(.refused(.hostDidNotAnswer), to: outbound)
+            return
+        }
+        let pairing = await withTaskCancellationHandler {
+            await session.waitForHost()
+        } onCancel: {
+            session.resolve(with: nil)
+        }
         timeout.cancel()
-        state.withLockedValue { _ = $0.sessions.removeValue(forKey: sessionID) }
+        removePendingSession(id: sessionID)
 
         guard let pairing else {
             try await Self.send(.refused(.hostDidNotAnswer), to: outbound)
@@ -451,8 +523,8 @@ public final class RelayServer: Sendable {
         // Only the registered host may take its sessions: the session ID
         // crossed the network in the clear, so it isn't proof on its own.
         guard let pending = state.withLockedValue({ $0.sessions[sessionID] }),
-              Self.isValidAcceptProof(signature, sessionID: sessionID, hostKey: pending.hostKey),
-              let session = state.withLockedValue({ $0.sessions.removeValue(forKey: sessionID) })
+              Self.isValidAcceptProof(signature, sessionID: sessionID, pending: pending),
+              let session = removePendingSession(id: sessionID)
         else {
             try await Self.send(.refused(.unknownSession), to: outbound)
             return
@@ -467,7 +539,7 @@ public final class RelayServer: Sendable {
             session.resolve(with: nil)
             return
         }
-        let splice = Splice(channels: [session.clientChannel, channel])
+        let splice = Splice(channels: [session.clientChannel, channel], halfCloseTimeout: configuration.halfCloseTimeout)
         guard session.resolve(with: Pairing(hostOutbound: outbound, splice: splice)) else {
             channel.close(promise: nil)
             return
@@ -483,16 +555,70 @@ public final class RelayServer: Sendable {
         await splice.pump(from: &reader, to: session.clientOutbound)
     }
 
+    /// Removes `id` from `state.sessions` and updates its per-host counter.
+    @discardableResult
+    private func removePendingSession(id: String) -> PendingSession? {
+        state.withLockedValue { state in
+            guard let removed = state.sessions.removeValue(forKey: id) else { return nil }
+            let remaining = state.pendingSessionsByHost[removed.hostKey, default: 1] - 1
+            state.pendingSessionsByHost[removed.hostKey] = remaining > 0 ? remaining : nil
+            return removed
+        }
+    }
+
     /// Whether `signature` is the registered host's over the accept payload.
-    private static func isValidAcceptProof(_ signature: Data, sessionID: String, hostKey: HostKey) -> Bool {
-        guard let publicKey = publicKey(for: hostKey.endpointID) else { return false }
-        let payload = RelayFrame.acceptProofPayload(namespace: hostKey.namespace, endpointID: hostKey.endpointID, sessionID: sessionID)
-        return publicKey.isValidSignature(signature, for: payload)
+    private static func isValidAcceptProof(_ signature: Data, sessionID: String, pending: PendingSession) -> Bool {
+        let payload = RelayFrame.acceptProofPayload(namespace: pending.hostKey.namespace, endpointID: pending.hostKey.endpointID, sessionID: sessionID)
+        return pending.hostPublicKey.isValidSignature(signature, for: payload)
     }
 
     /// Writes one framed event.
     private static func send(_ event: RelayEvent, to outbound: Outbound) async throws {
         try await outbound.write(ByteBuffer(bytes: try RelayFrame.encode(event)))
+    }
+}
+
+/// Keeps transient `accept()` errors (`EMFILE`, `ECONNABORTED`, etc.) from
+/// tearing down the listening `NIOAsyncChannel`, logging at most once per
+/// ten seconds.
+private final class TransientAcceptErrorHandler: ChannelInboundHandler, Sendable {
+    typealias InboundIn = any Channel
+
+    /// Receives rate-limited diagnostics.
+    private let log: @Sendable (String) -> Void
+    /// Last time a transient accept error was logged.
+    private let lastLogged = NIOLockedValueBox<NIODeadline?>(nil)
+
+    /// Creates a handler logging to `log`.
+    init(log: @escaping @Sendable (String) -> Void) {
+        self.log = log
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        if let ioError = error as? IOError, Self.isTransientAcceptError(ioError) {
+            let now = NIODeadline.now()
+            let shouldLog = lastLogged.withLockedValue { last in
+                if let last, now - last < .seconds(10) { return false }
+                last = now
+                return true
+            }
+            if shouldLog {
+                log("Transient accept error, keeping listener open: \(ioError)")
+            }
+            return
+        }
+        context.fireErrorCaught(error)
+    }
+
+    /// Whether `error` is a recoverable `accept(2)` error where the listening
+    /// socket itself remains healthy.
+    private static func isTransientAcceptError(_ error: IOError) -> Bool {
+        switch error.errnoCode {
+        case ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM:
+            true
+        default:
+            false
+        }
     }
 }
 
@@ -533,6 +659,8 @@ extension RelayServer {
     private final class PendingSession: Sendable {
         /// The host the client asked for.
         let hostKey: HostKey
+        /// The host's parsed Ed25519 public key, verified once on request.
+        let hostPublicKey: Curve25519.Signing.PublicKey
         /// The client's connection.
         let clientChannel: any Channel
         /// The writing half of the client's connection.
@@ -541,8 +669,9 @@ extension RelayServer {
         private let outcome = NIOLockedValueBox<(resolved: Bool, pairing: Pairing?, waiter: CheckedContinuation<Pairing?, Never>?)>((false, nil, nil))
 
         /// Creates a session for a client waiting on `hostKey`.
-        init(hostKey: HostKey, clientChannel: any Channel, clientOutbound: Outbound) {
+        init(hostKey: HostKey, hostPublicKey: Curve25519.Signing.PublicKey, clientChannel: any Channel, clientOutbound: Outbound) {
             self.hostKey = hostKey
+            self.hostPublicKey = hostPublicKey
             self.clientChannel = clientChannel
             self.clientOutbound = clientOutbound
         }
@@ -588,21 +717,27 @@ extension RelayServer {
         var hosts: [HostKey: HostRegistration] = [:]
         /// Sessions waiting for their host, by session ID.
         var sessions: [String: PendingSession] = [:]
+        /// Number of pending sessions currently waiting per host.
+        var pendingSessionsByHost: [HostKey: Int] = [:]
     }
 }
 
 /// Two joined connections. Each side's task copies its own input to the
 /// other side's output; neither leaves (which closes its connection) until
-/// both directions are done.
+/// both directions are done or the half-close timeout expires.
 private final class Splice: Sendable {
-    /// Both connections, closed together if either direction fails.
+    /// Both connections, closed together if either direction fails or stalls.
     private let channels: [any Channel]
-    /// Directions still copying, and the pumps waiting for the other.
-    private let remaining = NIOLockedValueBox<(count: Int, waiters: [CheckedContinuation<Void, Never>])>((2, []))
+    /// How long one direction may stay open after the other sends EOF.
+    private let halfCloseTimeout: TimeAmount
+    /// Directions still copying, the half-close deadline once one finishes,
+    /// and the pumps waiting for the other.
+    private let remaining = NIOLockedValueBox<(count: Int, deadline: Scheduled<Void>?, waiters: [CheckedContinuation<Void, Never>])>((2, nil, []))
 
-    /// Joins `channels`.
-    init(channels: [any Channel]) {
+    /// Joins `channels`, closing both if a half-close outlives `halfCloseTimeout`.
+    init(channels: [any Channel], halfCloseTimeout: TimeAmount) {
         self.channels = channels
+        self.halfCloseTimeout = halfCloseTimeout
     }
 
     /// Copies `reader`'s remaining input to `peer`, then waits for the
@@ -617,24 +752,53 @@ private final class Splice: Sendable {
             }
             peer.finish()
         } catch {
-            for channel in channels {
-                channel.close(promise: nil)
-            }
+            closeAll()
         }
         await finishDirection()
     }
 
-    /// Marks one direction done and waits until the other is too.
+    /// Closes both spliced channels.
+    private func closeAll() {
+        for channel in channels {
+            channel.close(promise: nil)
+        }
+    }
+
+    /// Marks one direction done and waits until the other is too (or closes
+    /// both after `halfCloseTimeout` / task cancellation).
     private func finishDirection() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let waiters = remaining.withLockedValue { state -> [CheckedContinuation<Void, Never>] in
-                state.count -= 1
-                state.waiters.append(continuation)
-                guard state.count == 0 else { return [] }
-                defer { state.waiters = [] }
-                return state.waiters
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let action = remaining.withLockedValue { state -> (waiters: [CheckedContinuation<Void, Never>], startDeadline: Bool, cancelDeadline: Scheduled<Void>?) in
+                    state.count -= 1
+                    state.waiters.append(continuation)
+                    if state.count == 0 {
+                        let waiters = state.waiters
+                        let deadline = state.deadline
+                        state.waiters = []
+                        state.deadline = nil
+                        return (waiters, false, deadline)
+                    }
+                    return ([], state.deadline == nil, nil)
+                }
+                action.cancelDeadline?.cancel()
+                if action.startDeadline, let loop = channels.first?.eventLoop {
+                    let scheduled = loop.scheduleTask(in: halfCloseTimeout) { [self] in
+                        self.closeAll()
+                    }
+                    let cancelImmediately = remaining.withLockedValue { state -> Bool in
+                        if state.count == 0 { return true }
+                        state.deadline = scheduled
+                        return false
+                    }
+                    if cancelImmediately {
+                        scheduled.cancel()
+                    }
+                }
+                action.waiters.forEach { $0.resume() }
             }
-            waiters.forEach { $0.resume() }
+        } onCancel: {
+            closeAll()
         }
     }
 }

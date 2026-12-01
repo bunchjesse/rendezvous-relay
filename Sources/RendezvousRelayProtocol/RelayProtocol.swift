@@ -143,6 +143,16 @@ extension RelayFrame {
     /// How many random bytes a session ID carries, before hex encoding.
     package static let sessionIDByteCount = 16
 
+    /// Longest namespace the relay accepts, in UTF-8 bytes.
+    package static let maxNamespaceLength = 256
+
+    /// Whether `namespace` is non-empty, within ``maxNamespaceLength`` bytes,
+    /// and contains no NUL byte so proof payloads carry it unambiguously.
+    package static func isWellFormedNamespace(_ namespace: String) -> Bool {
+        let bytes = namespace.utf8
+        return !bytes.isEmpty && bytes.count <= maxNamespaceLength && !bytes.contains(0)
+    }
+
     /// Whether `sessionID` has the shape the relay gives session IDs:
     /// ``sessionIDByteCount`` bytes as lowercase hex.
     package static func isWellFormedSessionID(_ sessionID: String) -> Bool {
@@ -151,6 +161,9 @@ extension RelayFrame {
 }
 
 extension Data {
+    /// Lowercase ASCII hex digits, indexed by nibble.
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     /// Decodes an even-length string of hexadecimal digits, or returns nil.
     package init?(relayHex string: String) {
         // `UInt8(_:radix:)` alone would also take a sign, as in "+f".
@@ -169,6 +182,12 @@ extension Data {
 
     /// Lowercase hexadecimal encoding, two digits per byte.
     package var relayHex: String {
-        map { String(format: "%02x", $0) }.joined()
+        var encoded = [UInt8]()
+        encoded.reserveCapacity(count * 2)
+        for byte in self {
+            encoded.append(Self.hexDigits[Int(byte >> 4)])
+            encoded.append(Self.hexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: encoded, as: UTF8.self)
     }
 }

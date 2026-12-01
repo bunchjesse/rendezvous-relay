@@ -72,6 +72,32 @@ struct RelayHandshakeTests {
         #expect(throws: RelayClientError.connectionClosed) { try joined.wait() }
         _ = try? channel.finish()
     }
+
+    /// Calling `join` on an already-closed channel throws without leaking an
+    /// uncompleted `EventLoopPromise`.
+    @Test func joinOnClosedChannelFailsWithoutLeakingPromise() throws {
+        let channel = EmbeddedChannel()
+        _ = try channel.finish()
+        #expect(throws: (any Error).self) {
+            _ = try RelayClient.connect(on: channel, namespace: "test", endpointID: "ab") { _ in }
+        }
+    }
+
+    /// A `connected` frame split byte-by-byte across inbound reads still joins
+    /// cleanly and forwards trailing peer bytes.
+    @Test func splitConnectedFrameStillJoins() throws {
+        let (channel, joined, received) = try startJoin()
+        _ = try channel.readOutbound(as: ByteBuffer.self)
+
+        let reply = try RelayFrame.encode(RelayEvent.connected) + Data("ok".utf8)
+        for byte in reply {
+            try channel.writeInbound(ByteBuffer(bytes: [byte]))
+        }
+
+        try joined.wait()
+        #expect(received.value.map { String(buffer: $0) }.joined() == "ok")
+        _ = try? channel.finish()
+    }
 }
 
 /// Records every buffer that reaches it.

@@ -84,6 +84,10 @@ struct RelayAddressTests {
         "host name:3340",
         "[fd00::1]x",
         "relay:example:com",
+        "::::",
+        "ab:cd:ef",
+        "1:2:3:4:5:6:7:8:9",
+        "[[fd00::1]]:3340",
     ])
     func rejectsMalformedAddresses(input: String) {
         #expect(RelayAddress(parsing: input) == nil)

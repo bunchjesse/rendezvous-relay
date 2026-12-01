@@ -45,7 +45,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "RendezvousRelayMain",
-            dependencies: ["RendezvousRelayServer"]
+            dependencies: ["RendezvousRelayProtocol", "RendezvousRelayServer"]
         ),
         .testTarget(
             name: "RendezvousRelayTests",

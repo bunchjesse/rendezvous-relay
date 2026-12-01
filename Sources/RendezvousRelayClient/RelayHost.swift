@@ -56,8 +56,9 @@ public final class RelayHost: Sendable {
     private let log: @Sendable (String) -> Void
     /// The reconnect loop, while started.
     private let task = NIOLockedValueBox<Task<Void, Never>?>(nil)
-    /// Sessions being taken right now.
-    private let accepting = NIOLockedValueBox(0)
+    /// Sessions currently being accepted, keyed so each can remove itself and
+    /// ``stop()`` can cancel in-flight dials.
+    private let inFlightAccepts = NIOLockedValueBox<[UUID: Task<Void, Never>]>([:])
 
     /// Creates a registration for the host `endpointID` in `namespace`.
     ///
@@ -94,21 +95,28 @@ public final class RelayHost: Sendable {
     public func start() {
         task.withLockedValue { task in
             guard task == nil else { return }
-            task = Task { await self.run() }
+            task = Task { [weak self] in await self?.run() }
         }
     }
 
     /// Ends the registration and its reconnect loop, closing the control
-    /// connection. Sessions already joined stay open.
+    /// connection and cancelling any in-flight session accepts. Sessions
+    /// already joined stay open.
     public func stop() {
         task.withLockedValue { task in
             task?.cancel()
             task = nil
         }
+        let accepts = inFlightAccepts.withLockedValue { map -> [Task<Void, Never>] in
+            defer { map.removeAll() }
+            return Array(map.values)
+        }
+        accepts.forEach { $0.cancel() }
     }
 
     /// Registers again and again, waiting a second after a failure and
-    /// doubling the wait up to ``maximumBackoff`` while failures continue.
+    /// doubling the wait up to ``maximumBackoff`` while failures continue,
+    /// with small jitter so many hosts don't reconnect in lockstep.
     /// A registration that lasted ``stableRegistration`` starts over at a second.
     private func run() async {
         var backoff: Duration = .seconds(1)
@@ -125,7 +133,8 @@ public final class RelayHost: Sendable {
             if ContinuousClock.now - started >= Self.stableRegistration {
                 backoff = .seconds(1)
             }
-            try? await Task.sleep(for: backoff)
+            let jittered = backoff * Double.random(in: 0.75...1.25)
+            try? await Task.sleep(for: jittered)
             backoff = min(backoff * 2, Self.maximumBackoff)
         }
     }
@@ -168,18 +177,19 @@ public final class RelayHost: Sendable {
                         log("Ignored a relayed session with a malformed ID")
                         continue
                     }
-                    let admitted = accepting.withLockedValue { count in
-                        guard count < Self.maxConcurrentAccepts else { return false }
-                        count += 1
+                    let acceptID = UUID()
+                    let admitted = inFlightAccepts.withLockedValue { map -> Bool in
+                        guard map.count < Self.maxConcurrentAccepts else { return false }
+                        map[acceptID] = Task { [weak self] in
+                            guard let self else { return }
+                            await self.accept(sessionID: sessionID)
+                            self.inFlightAccepts.withLockedValue { _ = $0.removeValue(forKey: acceptID) }
+                        }
                         return true
                     }
                     guard admitted else {
                         log("Ignored a relayed session: \(Self.maxConcurrentAccepts) are already being taken")
                         continue
-                    }
-                    Task {
-                        await self.accept(sessionID: sessionID)
-                        self.accepting.withLockedValue { $0 -= 1 }
                     }
                 default:
                     throw RelayClientError.unexpectedEvent(event)

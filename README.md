@@ -20,20 +20,20 @@ sequenceDiagram
     participant C as Client
     H->>R: listen(namespace, endpointID)
     R->>H: challenge(nonce)
-    H->>R: proof(sign(nonce))
+    H->>R: proof(sign(listenProofPayload))
     R->>H: registered
-    Note over H,R: control connection stays open (ping/pong every 20 s)
+    Note over H,R: control connection stays open (ping/pong, 20 s default)
     C->>R: connect(namespace, endpointID)
     R->>H: incoming(sessionID)
-    H->>R: accept(sessionID, sign(sessionID)) on a new connection
+    H->>R: accept(sessionID, sign(acceptProofPayload)) on a new connection
     R->>H: connected
     R->>C: connected
     Note over H,C: the relay splices the two connections; framing ends
 ```
 
-- **Framing.** Every message is a 4-byte big-endian length followed by that many bytes of JSON, at most 16 KiB. Once the relay sends `connected`, the connection carries the peers' bytes only.
+- **Framing.** Every message is a 4-byte big-endian length followed by that many bytes of JSON (Swift's synthesized `Codable` encoding for `RelayRequest`/`RelayEvent`, with `Data` base64-encoded), at most 16 KiB. Once the relay sends `connected`, the connection carries the peers' bytes only.
 - **Endpoint IDs** are Ed25519 public keys as 64 lowercase hex digits. A host proves it owns its key by signing the relay's nonce (`RelayFrame.listenProofPayload`), and signs each session it takes (`RelayFrame.acceptProofPayload`), so nobody else can register as the host or steal its sessions. A newer registration with a valid proof replaces an older one, which is how a host that changed networks takes its name back.
-- **Clients are not authenticated by the relay.** Anyone who knows a host's endpoint ID can ask to be joined to it; the host's own protocol must decide whether to trust the peer, as SSH does with keys.
+- **Clients are not authenticated by the relay.** Anyone who knows a host's endpoint ID can ask whether it is online (`hostOffline` vs. session start) and trigger the host to dial an accept connection up to `maxPendingSessionsPerHost`; the host's own protocol must decide whether to admit the peer, as SSH does with keys.
 - **Namespaces.** A host registered in one namespace can't be reached from another. A relay can be limited to a list of namespaces (`--allow-namespace`), which keeps other applications off it. Namespaces aren't secret — they travel in the clear — so the list stops casual and accidental use, not someone who sets out to use your relay.
 - **Refusals** (`RelayRefusal`): `hostOffline`, `hostDidNotAnswer`, `invalidProof`, `unknownSession`, `busy`, `invalidRequest`, `namespaceNotAllowed`.
 
@@ -42,7 +42,7 @@ sequenceDiagram
 Add the package, and depend on `RendezvousRelayClient` (or just `RendezvousRelayProtocol` for the wire types and `RelayAddress`):
 
 ```swift
-.package(url: "https://github.com/bunchjesse/rendezvous-relay.git", from: "0.1.0"),
+.package(url: "https://github.com/bunchjesse/rendezvous-relay.git", from: "0.1.3"),
 ```
 
 Open the TCP connection yourself, with whatever transport suits the platform (`NIOTransportServices` on Apple platforms, `NIOPosix` elsewhere), then hand the channel to the relay before anything else uses it. Once the relay joins the two ends, your `install` closure adds the application's handlers; any of the peer's bytes that arrived with the relay's last frame are passed on to them.

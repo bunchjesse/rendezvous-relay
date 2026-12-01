@@ -7,7 +7,7 @@ Notes for agents working in this repo: a generic TCP relay that joins two device
 | Path | Contents |
 |------|----------|
 | `Sources/RendezvousRelayProtocol` | Wire format and `RelayAddress`. Foundation only — keep it that way so any client can adopt it |
-| `Sources/RendezvousRelayClient` | `RelayClient` (`RelayHandshakeHandler`) and `RelayHost` (`RelayControlHandler`). `NIOCore` only: transport and signing are the caller's |
+| `Sources/RendezvousRelayClient` | `RelayClient` (`RelayHandshakeHandler`) and `RelayHost` (`RelayControlHandler`). `NIOCore` and `NIOConcurrencyHelpers` only: transport and signing are the caller's |
 | `Sources/RendezvousRelayServer` | `RelayServer` and `RelayServerConfiguration` (NIOPosix, swift-crypto) |
 | `Sources/RendezvousRelayMain` | The `rendezvous-relay` executable: flags and environment, signal handling |
 | `Tests/RendezvousRelayTests` | Swift Testing; an in-process relay on 127.0.0.1 (`TestRelay`), `RawRelayConnection` for hand-built frames, `EmbeddedChannel` tests for the handshake |
